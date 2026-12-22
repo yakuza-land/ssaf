@@ -9,15 +9,20 @@ jobs:
         with:
           distribution: temurin
           java-version: 25
+      - name: Restore folders
+        run: |
+          J=src/main/java/dev/texturemixer
+          R=src/main/resources
+          mkdir -p $J $R/assets/texturemixer/lang gradle/wrapper
+          mv MixerScreen.java TextureMixerClient.java PackScanner.java MixStore.java $J/
+          mv fabric.mod.json $R/
+          mv en_us.json ru_ru.json $R/assets/texturemixer/lang/
+          mv gradle-wrapper.jar gradle-wrapper.properties gradle/wrapper/
       - name: Build
         run: |
-          for z in *.zip; do if [ -f "$z" ]; then unzip -o "$z"; fi; done
-          file=$(find . -name settings.gradle | head -n 1)
-          if [ -z "$file" ]; then echo "Исходники мода не найдены"; exit 1; fi
-          cd "$(dirname "$file")"
           chmod +x gradlew
           ./gradlew build
       - uses: actions/upload-artifact@v4
         with:
           name: texturemixer
-          path: "**/build/libs/*.jar"
+          path: build/libs/*.jar
