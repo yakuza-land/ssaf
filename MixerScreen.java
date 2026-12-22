@@ -7,6 +7,10 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.Deque;
+import java.util.ArrayDeque;
+import java.nio.file.Files;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
@@ -16,6 +20,8 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.server.packs.PackType;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.network.chat.Component;
@@ -26,7 +32,8 @@ public final class MixerScreen extends Screen {
 	private static final String[] CATEGORIES = {"", "item", "block", "gui", "entity"};
 	private static final String[] LABELS = {"Все", "Предметы", "Блоки", "Интерфейс", "Существа"};
 	private static final int CARD_W = 100;
-	private static final int CARD_H = 100;
+	private static final int CARD_H = 122;
+	private static final String CUSTOM = "texturemixer_custom";
 
 	private record Preview(Identifier id, int x, int y, int width, int height, int textureWidth, int textureHeight) {
 	}
@@ -96,6 +103,19 @@ public final class MixerScreen extends Screen {
 
 		buildCards();
 
+		if (current != null) {
+			button("С нуля 16x16", width - 180, 2, 86, () -> edit(null, 16));
+			button("Из ванили", width - 90, 2, 84, () -> {
+				try {
+					byte[] data = vanillaBytes(current);
+					if (data == null) status = "В ванили нет этой текстуры";
+					else edit(data, 0);
+				} catch (IOException e) {
+					status = "Не удалось прочитать ванильную текстуру";
+				}
+			});
+		}
+
 		int w = (width - 24) / 3;
 		button("Применить", 6, height - 26, w, this::applyMix);
 		button("Сбросить всё", 12 + w, height - 26, w, () -> {
@@ -124,12 +144,78 @@ public final class MixerScreen extends Screen {
 				status = "Ошибка чтения: " + error.getMessage();
 			} else {
 				textures = result.textures();
+				addVanilla();
 				selection.putAll(result.selection());
 				loading = false;
 				status = textures.isEmpty() ? "Паки не найдены в папке resourcepacks" : "";
 			}
 			if (minecraft.screen == this) refresh();
 		}, minecraft);
+	}
+
+	private void addVanilla() {
+		minecraft.getVanillaPackResources().listResources(PackType.CLIENT_RESOURCES, "minecraft", "textures", (id, data) -> {
+			if (id.getPath().endsWith(".png")) {
+				textures.computeIfAbsent("assets/minecraft/" + id.getPath(), key -> new ArrayList<>());
+			}
+		});
+	}
+
+	private byte[] vanillaBytes(String texture) throws IOException {
+		String[] parts = texture.split("/", 3);
+		var supplier = minecraft.getVanillaPackResources().getResource(PackType.CLIENT_RESOURCES,
+				Identifier.fromNamespaceAndPath(parts[1], parts[2]));
+		if (supplier == null) return null;
+		try (var in = supplier.get()) {
+			return in.readAllBytes();
+		}
+	}
+
+	/** Opens the editor on a blank canvas (base == null) or on a copy of an existing texture. */
+	private void edit(byte[] base, int size) {
+		String texture = current;
+		try {
+			NativeImage image;
+			if (base == null) {
+				image = new NativeImage(size, size, true);
+			} else {
+				try (NativeImage source = NativeImage.read(new ByteArrayInputStream(base))) {
+					int w = source.getWidth();
+					// Only the first frame of an animation strip is edited.
+					int h = source.getHeight() > w && source.getHeight() % w == 0 ? w : source.getHeight();
+					if (w > 128 || h > 128) {
+						status = "Редактор работает с текстурами до 128x128";
+						return;
+					}
+					image = new NativeImage(w, h, true);
+					for (int x = 0; x < w; x++) {
+						for (int y = 0; y < h; y++) image.setPixel(x, y, source.getPixel(x, y));
+					}
+				}
+			}
+			minecraft.setScreen(new EditorScreen(this, image, edited -> saveCustom(texture, edited)));
+		} catch (IOException | RuntimeException e) {
+			status = "Не удалось открыть текстуру";
+		}
+	}
+
+	private void saveCustom(String texture, NativeImage image) {
+		try {
+			Path pack = minecraft.getResourcePackDirectory().resolve(CUSTOM);
+			Path file = pack.resolve(texture);
+			Files.createDirectories(file.getParent());
+			Files.writeString(pack.resolve("pack.mcmeta"),
+					"{\"pack\":{\"description\":\"My textures\",\"min_format\":75,\"max_format\":75}}");
+			image.writeToFile(file);
+			List<Path> packs = textures.computeIfAbsent(texture, key -> new ArrayList<>());
+			if (!packs.contains(pack)) packs.add(0, pack);
+			selection.put(texture, CUSTOM);
+			MixStore.save(config, selection);
+			variantPage = 0;
+			status = "Сохранено. Нажмите «Применить»";
+		} catch (IOException e) {
+			status = "Ошибка сохранения: " + e.getMessage();
+		}
 	}
 
 	private void filter() {
@@ -164,6 +250,14 @@ public final class MixerScreen extends Screen {
 				refresh();
 			});
 			button("Всё из пака", x, y + 74, CARD_W - 4, () -> takeAll(pack));
+			button("Изменить", x, y + 96, CARD_W - 4, () -> {
+				try {
+					byte[] data = PackScanner.read(pack, current);
+					if (data != null) edit(data, 0);
+				} catch (IOException e) {
+					status = "Не удалось прочитать текстуру";
+				}
+			});
 		}
 		if (pages > 1) {
 			button("<", left, height - 52, 20, () -> turnVariants(-1));
@@ -248,7 +342,7 @@ public final class MixerScreen extends Screen {
 	private String shortName(String texture) {
 		int start = texture.indexOf("/textures/") + "/textures/".length();
 		String name = texture.substring(start, texture.length() - ".png".length());
-		return name.substring(name.lastIndexOf('/') + 1) + " (" + textures.get(texture).size() + ")";
+		return name + " (" + textures.get(texture).size() + ")";
 	}
 
 	private String fit(String text, int max) {
@@ -292,5 +386,187 @@ public final class MixerScreen extends Screen {
 	@Override
 	public void onClose() {
 		back.run();
+	}
+}
+
+/** Small pixel editor: left button paints, right button erases. */
+final class EditorScreen extends Screen {
+	private enum Tool { PENCIL, FILL, PICK }
+
+	private static final String[] TOOL_NAMES = {"Карандаш", "Заливка", "Пипетка"};
+	private static final int[] PALETTE = {
+			0xFF000000, 0xFFFFFFFF, 0xFF7F7F7F, 0xFFB02E26, 0xFFF9801D, 0xFFFED83D, 0xFF80C71F, 0xFF5E7C16,
+			0xFF3AB3DA, 0xFF3C44AA, 0xFF8932B8, 0xFFF38BAA, 0xFF835432, 0xFF4AEDD9, 0xFF2B1B0E, 0xFFC6C6C6};
+
+	private final Screen parent;
+	private final NativeImage image;
+	private final Consumer<NativeImage> onSave;
+	private final Deque<int[]> undo = new ArrayDeque<>();
+	private Tool tool = Tool.PENCIL;
+	private int color = 0xFF000000;
+	private String hex = "000000";
+	private int cell;
+	private int originX;
+	private int originY;
+
+	EditorScreen(Screen parent, NativeImage image, Consumer<NativeImage> onSave) {
+		super(Component.literal("Редактор текстуры"));
+		this.parent = parent;
+		this.image = image;
+		this.onSave = onSave;
+	}
+
+	@Override
+	protected void init() {
+		cell = Math.max(1, Math.min((width - 130) / image.getWidth(), (height - 28) / image.getHeight()));
+		originX = 8;
+		originY = 22;
+		int x = width - 110;
+
+		EditBox box = new EditBox(font, x, 22, 104, 18, Component.literal("HEX"));
+		box.setMaxLength(6);
+		box.setValue(hex);
+		box.setResponder(value -> {
+			hex = value;
+			if (value.matches("[0-9a-fA-F]{6}")) color = 0xFF000000 | Integer.parseInt(value, 16);
+		});
+		addRenderableWidget(box);
+
+		// Palette swatches are drawn in render() and clicked in mouseClicked().
+		add(TOOL_NAMES[tool.ordinal()], x, 134, () -> {
+			tool = Tool.values()[(tool.ordinal() + 1) % Tool.values().length];
+			rebuildWidgets();
+		});
+		add("Отменить", x, 156, () -> {
+			int[] previous = undo.pollFirst();
+			if (previous != null) restore(previous);
+		});
+		add("Сохранить", x, 178, () -> {
+			onSave.accept(image);
+			onClose();
+		});
+		add("Отмена", x, 200, this::onClose);
+	}
+
+	private void add(String label, int x, int y, Runnable action) {
+		addRenderableWidget(Button.builder(Component.literal(label), b -> action.run()).bounds(x, y, 104, 20).build());
+	}
+
+	private void setColor(int argb) {
+		color = argb;
+		hex = String.format("%06X", argb & 0xFFFFFF);
+		rebuildWidgets();
+	}
+
+	private int[] snapshot() {
+		int w = image.getWidth();
+		int[] pixels = new int[w * image.getHeight()];
+		for (int i = 0; i < pixels.length; i++) pixels[i] = image.getPixel(i % w, i / w);
+		return pixels;
+	}
+
+	private void restore(int[] pixels) {
+		int w = image.getWidth();
+		for (int i = 0; i < pixels.length; i++) image.setPixel(i % w, i / w, pixels[i]);
+	}
+
+	private boolean onCanvas(double mouseX, double mouseY) {
+		return mouseX >= originX && mouseY >= originY
+				&& mouseX < originX + image.getWidth() * cell && mouseY < originY + image.getHeight() * cell;
+	}
+
+	private void paint(double mouseX, double mouseY, int button) {
+		int px = (int) (mouseX - originX) / cell;
+		int py = (int) (mouseY - originY) / cell;
+		int value = button == 1 ? 0 : color;
+		if (tool == Tool.FILL) fill(px, py, image.getPixel(px, py), value);
+		else image.setPixel(px, py, value);
+	}
+
+	private void fill(int startX, int startY, int from, int to) {
+		if (from == to) return;
+		Deque<int[]> queue = new ArrayDeque<>();
+		queue.add(new int[]{startX, startY});
+		while (!queue.isEmpty()) {
+			int[] p = queue.poll();
+			if (p[0] < 0 || p[1] < 0 || p[0] >= image.getWidth() || p[1] >= image.getHeight()) continue;
+			if (image.getPixel(p[0], p[1]) != from) continue;
+			image.setPixel(p[0], p[1], to);
+			queue.add(new int[]{p[0] + 1, p[1]});
+			queue.add(new int[]{p[0] - 1, p[1]});
+			queue.add(new int[]{p[0], p[1] + 1});
+			queue.add(new int[]{p[0], p[1] - 1});
+		}
+	}
+
+	@Override
+	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+		double mx = event.x();
+		double my = event.y();
+		for (int i = 0; i < PALETTE.length; i++) {
+			int x = width - 110 + (i % 4) * 26;
+			int y = 44 + (i / 4) * 22;
+			if (mx >= x && mx < x + 24 && my >= y && my < y + 20) {
+				setColor(PALETTE[i]);
+				return true;
+			}
+		}
+		if (onCanvas(mx, my)) {
+			if (tool == Tool.PICK) {
+				int picked = image.getPixel((int) (mx - originX) / cell, (int) (my - originY) / cell);
+				if ((picked >>> 24) != 0) {
+					tool = Tool.PENCIL;
+					setColor(picked);
+				}
+				return true;
+			}
+			undo.addFirst(snapshot());
+			if (undo.size() > 50) undo.removeLast();
+			paint(mx, my, event.button());
+			return true;
+		}
+		return super.mouseClicked(event, doubleClick);
+	}
+
+	@Override
+	public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
+		if (tool == Tool.PENCIL && onCanvas(event.x(), event.y())) {
+			paint(event.x(), event.y(), event.button());
+			return true;
+		}
+		return super.mouseDragged(event, dragX, dragY);
+	}
+
+	@Override
+	public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
+		super.render(graphics, mouseX, mouseY, delta);
+		graphics.drawCenteredString(font, title, width / 2, 7, 0xFFFFFFFF);
+		for (int x = 0; x < image.getWidth(); x++) {
+			for (int y = 0; y < image.getHeight(); y++) {
+				int left = originX + x * cell;
+				int top = originY + y * cell;
+				// Checkerboard shows transparent pixels.
+				graphics.fill(left, top, left + cell, top + cell, (x + y) % 2 == 0 ? 0xFF555555 : 0xFF777777);
+				graphics.fill(left, top, left + cell, top + cell, image.getPixel(x, y));
+			}
+		}
+		for (int i = 0; i < PALETTE.length; i++) {
+			int x = width - 110 + (i % 4) * 26;
+			int y = 44 + (i / 4) * 22;
+			graphics.fill(x, y, x + 24, y + 20, PALETTE[i] == color ? 0xFFFFFF55 : 0xFF222222);
+			graphics.fill(x + 2, y + 2, x + 22, y + 18, PALETTE[i]);
+		}
+		graphics.fill(width - 110, 224, width - 6, 234, color);
+	}
+
+	@Override
+	public void removed() {
+		// The screen is never reopened after it closes, so free the native memory.
+		image.close();
+	}
+
+	@Override
+	public void onClose() {
+		minecraft.setScreen(parent);
 	}
 }
