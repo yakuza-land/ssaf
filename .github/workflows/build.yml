@@ -1,0 +1,23 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Build
+        run: |
+          for z in *.zip; do if [ -f "$z" ]; then unzip -o "$z"; fi; done
+          file=$(find . -name settings.gradle | head -n 1)
+          if [ -z "$file" ]; then echo "Исходники мода не найдены"; exit 1; fi
+          cd "$(dirname "$file")"
+          chmod +x gradlew
+          ./gradlew build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: texturemixer
+          path: "**/build/libs/*.jar"
