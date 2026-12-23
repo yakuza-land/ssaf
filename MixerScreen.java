@@ -4,6 +4,14 @@ import com.mojang.blaze3d.platform.NativeImage;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
+import java.nio.ShortBuffer;
+import org.lwjgl.openal.AL10;
+import org.lwjgl.stb.STBVorbis;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.libc.LibCStdlib;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,8 +39,8 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.repository.PackRepository;
 
 public final class MixerScreen extends Screen {
-	private static final String[] CATEGORIES = {"", "item", "block", "gui", "entity"};
-	private static final String[] LABELS = {"Все", "Предметы", "Блоки", "Интерфейс", "Существа"};
+	private static final String[] CATEGORIES = {"", "textures/item", "textures/block", "textures/gui", "textures/entity", "sounds"};
+	private static final String[] LABELS = {"Все", "Предметы", "Блоки", "Интерфейс", "Существа", "Звуки"};
 	private static final int CARD_W = 100;
 	private static final int CARD_H = 122;
 	private static final String CUSTOM = "texturemixer_custom";
@@ -105,7 +113,7 @@ public final class MixerScreen extends Screen {
 
 		buildCards();
 
-		if (current != null) {
+		if (current != null && !current.endsWith(".ogg")) {
 			button("С нуля 16x16", width - 180, 2, 86, () -> edit(null, 16));
 			button("Из ванили", width - 90, 2, 84, () -> {
 				try {
@@ -222,7 +230,7 @@ public final class MixerScreen extends Screen {
 
 	private void filter() {
 		String needle = search.toLowerCase(Locale.ROOT).trim();
-		String folder = CATEGORIES[category].isEmpty() ? "" : "/textures/" + CATEGORIES[category] + "/";
+		String folder = CATEGORIES[category].isEmpty() ? "" : "/" + CATEGORIES[category] + "/";
 		filtered = textures.keySet().stream()
 				.filter(t -> t.contains(folder) && t.contains(needle))
 				.toList();
@@ -243,7 +251,9 @@ public final class MixerScreen extends Screen {
 			String name = pack.getFileName().toString();
 			int x = left + (i % columns) * CARD_W;
 			int y = 44 + (i / columns) * CARD_H;
-			addPreview(pack, x + (CARD_W - 48) / 2, y);
+			boolean sound = current.endsWith(".ogg");
+			if (sound) button("Слушать", x, y + 14, CARD_W - 4, () -> play(pack));
+			else addPreview(pack, x + (CARD_W - 48) / 2, y);
 			boolean chosen = name.equals(selection.get(current));
 			button(fit((chosen ? "[x] " : "") + name.replace(".zip", ""), CARD_W - 12), x, y + 52, CARD_W - 4, () -> {
 				if (chosen) selection.remove(current);
@@ -252,7 +262,7 @@ public final class MixerScreen extends Screen {
 				refresh();
 			});
 			button("Всё из пака", x, y + 74, CARD_W - 4, () -> takeAll(pack));
-			button("Изменить", x, y + 96, CARD_W - 4, () -> {
+			if (!sound) button("Изменить", x, y + 96, CARD_W - 4, () -> {
 				try {
 					byte[] data = PackScanner.read(pack, current);
 					if (data != null) edit(data, 0);
@@ -295,6 +305,79 @@ public final class MixerScreen extends Screen {
 			previews.add(new Preview(id, x, y, Math.max(1, 48 * w / size), Math.max(1, 48 * frame / size), w, h));
 		} catch (IOException | RuntimeException e) {
 			status = "Не удалось показать текстуру из " + pack.getFileName();
+		}
+	}
+
+	private int soundSource;
+	private int soundBuffer;
+
+	/** Plays an OGG straight from the pack through Minecraft's OpenAL context. */
+	private void play(Path pack) {
+		stopSound();
+		ByteBuffer encoded = null;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			byte[] data = PackScanner.read(pack, current);
+			if (data == null) return;
+			encoded = MemoryUtil.memAlloc(data.length).put(data).flip();
+			IntBuffer channels = stack.mallocInt(1);
+			IntBuffer rate = stack.mallocInt(1);
+			ShortBuffer pcm = STBVorbis.stb_vorbis_decode_memory(encoded, channels, rate);
+			if (pcm == null) {
+				status = "Не удалось декодировать звук";
+				return;
+			}
+			soundBuffer = AL10.alGenBuffers();
+			AL10.alBufferData(soundBuffer, channels.get(0) == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16,
+					pcm, rate.get(0));
+			LibCStdlib.free(pcm);
+			soundSource = AL10.alGenSources();
+			// Relative to the listener, so the player's position does not matter.
+			AL10.alSourcei(soundSource, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
+			AL10.alSourcef(soundSource, AL10.AL_GAIN, 0.6f);
+			AL10.alSourcei(soundSource, AL10.AL_BUFFER, soundBuffer);
+			AL10.alSourcePlay(soundSource);
+		} catch (IOException e) {
+			status = "Не удалось прочитать звук";
+		} finally {
+			MemoryUtil.memFree(encoded);
+		}
+	}
+
+	private void stopSound() {
+		if (soundSource != 0) {
+			AL10.alSourceStop(soundSource);
+			AL10.alDeleteSources(soundSource);
+			AL10.alDeleteBuffers(soundBuffer);
+			soundSource = 0;
+		}
+	}
+
+	/** Dropping your own .png or .ogg onto the window replaces the selected entry. */
+	@Override
+	public void onFilesDrop(List<Path> files) {
+		if (loading || current == null || files.isEmpty()) return;
+		String type = current.substring(current.length() - 4);
+		Path file = files.get(0);
+		if (!file.toString().toLowerCase(Locale.ROOT).endsWith(type)) {
+			status = "Нужен файл " + type;
+			return;
+		}
+		try {
+			Path pack = minecraft.getResourcePackDirectory().resolve(CUSTOM);
+			Path target = pack.resolve(current);
+			Files.createDirectories(target.getParent());
+			Files.writeString(pack.resolve("pack.mcmeta"),
+					"{\"pack\":{\"description\":\"My textures\",\"min_format\":75,\"max_format\":75}}");
+			Files.copy(file, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+			List<Path> packs = textures.computeIfAbsent(current, key -> new ArrayList<>());
+			if (!packs.contains(pack)) packs.add(0, pack);
+			selection.put(current, CUSTOM);
+			MixStore.save(config, selection);
+			variantPage = 0;
+			status = "Файл добавлен. Нажмите «Применить»";
+			refresh();
+		} catch (IOException e) {
+			status = "Ошибка: " + e.getMessage();
 		}
 	}
 
@@ -342,8 +425,8 @@ public final class MixerScreen extends Screen {
 	}
 
 	private String shortName(String texture) {
-		int start = texture.indexOf("/textures/") + "/textures/".length();
-		String name = texture.substring(start, texture.length() - ".png".length());
+		String path = texture.split("/", 4)[3];
+		String name = path.substring(0, path.length() - 4);
 		return name + " (" + textures.get(texture).size() + ")";
 	}
 
@@ -382,6 +465,7 @@ public final class MixerScreen extends Screen {
 
 	@Override
 	public void removed() {
+		stopSound();
 		releasePreviews();
 	}
 
