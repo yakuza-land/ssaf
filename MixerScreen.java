@@ -1,6 +1,5 @@
 package dev.texturemixer;
 
-import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -23,13 +22,13 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
+import org.lwjgl.glfw.GLFW;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.repository.PackRepository;
-import org.lwjgl.glfw.GLFW;
 
 public final class MixerScreen extends Screen {
 	private static final String[] CATEGORIES = {"", "item", "block", "gui", "entity"};
@@ -392,22 +391,21 @@ public final class MixerScreen extends Screen {
 	}
 }
 
-/**
- * Small pixel editor.
- *
- * Tools: pencil, eraser, fill, picker. The right mouse button always erases,
- * whatever tool is active. Keyboard: B/E/G/I switch tools, Ctrl+Z undo,
- * Ctrl+Y (or Ctrl+Shift+Z) redo, Ctrl+S save, +/- and the mouse wheel zoom.
- */
+/** Pixel editor. Left button uses the tool, right erases, middle drags the canvas, wheel zooms. */
 final class EditorScreen extends Screen {
-	private enum Tool { PENCIL, ERASER, FILL, PICK }
+	private enum Tool {
+		PENCIL("Кисть B"), ERASER("Ластик E"), FILL("Залив. F"), PICK("Пипетка I");
 
-	private static final String[] TOOL_KEYS = {"К", "Л", "З", "П"};
+		private final String label;
+
+		Tool(String label) {
+			this.label = label;
+		}
+	}
+
 	private static final int[] PALETTE = {
 			0xFF000000, 0xFFFFFFFF, 0xFF7F7F7F, 0xFFB02E26, 0xFFF9801D, 0xFFFED83D, 0xFF80C71F, 0xFF5E7C16,
 			0xFF3AB3DA, 0xFF3C44AA, 0xFF8932B8, 0xFFF38BAA, 0xFF835432, 0xFF4AEDD9, 0xFF2B1B0E, 0xFFC6C6C6};
-	private static final int PANEL_X = 110; // distance from the right edge
-	private static final int HINT_Y_OFFSET = 12;
 
 	private final Screen parent;
 	private final NativeImage image;
@@ -417,13 +415,13 @@ final class EditorScreen extends Screen {
 	private Tool tool = Tool.PENCIL;
 	private int color = 0xFF000000;
 	private String hex = "000000";
-	private int cell;
-	private int originX;
-	private int originY;
-	private int zoom = 1;
+	private boolean grid = true;
+	private boolean stroke;
 	private int lastX;
 	private int lastY;
-	private boolean dragging;
+	private int cell;
+	private double originX;
+	private double originY;
 
 	EditorScreen(Screen parent, NativeImage image, Consumer<NativeImage> onSave) {
 		super(Component.literal("Редактор текстуры"));
@@ -434,8 +432,8 @@ final class EditorScreen extends Screen {
 
 	@Override
 	protected void init() {
-		layout();
-		int x = width - PANEL_X;
+		if (cell == 0) fit();
+		int x = width - 110;
 
 		EditBox box = new EditBox(font, x, 22, 104, 18, Component.literal("HEX"));
 		box.setMaxLength(6);
@@ -446,42 +444,44 @@ final class EditorScreen extends Screen {
 		});
 		addRenderableWidget(box);
 
-		Tool[] tools = Tool.values();
-		for (int i = 0; i < tools.length; i++) {
-			Tool t = tools[i];
-			add(TOOL_KEYS[i], x + i * 26, 44, 25, () -> setTool(t));
+		for (Tool t : Tool.values()) {
+			int i = t.ordinal();
+			add((tool == t ? "> " : "") + t.label, x + (i % 2) * 53, 104 + (i / 2) * 20, 51, () -> select(t));
 		}
-		add("Отменить", x, 170, 51, this::undo);
-		add("Вернуть", x + 53, 170, 51, this::redo);
-		add("Сохранить", x, 194, 104, this::save);
-		add("Отмена", x, 218, 104, this::onClose);
-	}
-
-	/** Fits the canvas to the window and recenters it; panel occupies the right 122 px. */
-	private void layout() {
-		int base = Math.max(1, Math.min((width - 130) / image.getWidth(), (height - 28) / image.getHeight()));
-		cell = Math.max(1, Math.min(base * zoom, 64));
-		int maxW = Math.max(1, (width - 140) / image.getWidth());
-		int maxH = Math.max(1, (height - 32) / image.getHeight());
-		cell = Math.min(cell, Math.min(maxW, maxH));
-		int canvasW = image.getWidth() * cell;
-		int canvasH = image.getHeight() * cell;
-		originX = 8 + Math.max(0, (width - 130 - canvasW) / 2);
-		originY = 22 + Math.max(0, (height - 36 - canvasH) / 2);
+		add("Назад ^Z", x, 146, 51, () -> step(undo, redo));
+		add("Вперёд ^Y", x + 53, 146, 51, () -> step(redo, undo));
+		add("Сетка G", x, 166, 51, () -> grid = !grid);
+		add("Центр R", x + 53, 166, 51, this::fit);
+		add("Сохранить", x, 190, 104, () -> {
+			onSave.accept(image);
+			onClose();
+		});
+		add("Отмена", x, 212, 104, this::onClose);
 	}
 
 	private void add(String label, int x, int y, int w, Runnable action) {
-		addRenderableWidget(Button.builder(Component.literal(label), b -> action.run()).bounds(x, y, w, 20).build());
+		addRenderableWidget(Button.builder(Component.literal(label), b -> action.run()).bounds(x, y, w, 18).build());
 	}
 
-	private void setTool(Tool t) {
-		tool = t;
+	private void select(Tool next) {
+		tool = next;
+		rebuildWidgets();
 	}
 
 	private void setColor(int argb) {
 		color = argb;
 		hex = String.format("%06X", argb & 0xFFFFFF);
+		if (tool == Tool.ERASER || tool == Tool.PICK) tool = Tool.PENCIL;
 		rebuildWidgets();
+	}
+
+	/** Zooms so the whole texture fits and centers it. */
+	private void fit() {
+		int areaW = width - 126;
+		int areaH = height - 38;
+		cell = Math.max(1, Math.min(areaW / image.getWidth(), areaH / image.getHeight()));
+		originX = 8 + (areaW - image.getWidth() * cell) / 2.0;
+		originY = 22 + (areaH - image.getHeight() * cell) / 2.0;
 	}
 
 	private int[] snapshot() {
@@ -491,89 +491,48 @@ final class EditorScreen extends Screen {
 		return pixels;
 	}
 
-	private void restore(int[] pixels) {
+	private void step(Deque<int[]> from, Deque<int[]> to) {
+		int[] pixels = from.pollFirst();
+		if (pixels == null) return;
+		to.addFirst(snapshot());
 		int w = image.getWidth();
 		for (int i = 0; i < pixels.length; i++) image.setPixel(i % w, i / w, pixels[i]);
 	}
 
-	private void undo() {
-		int[] previous = undo.pollFirst();
-		if (previous == null) return;
-		redo.addFirst(snapshot());
-		restore(previous);
-	}
-
-	private void redo() {
-		int[] next = redo.pollFirst();
-		if (next == null) return;
-		undo.addFirst(snapshot());
-		restore(next);
-	}
-
-	private void save() {
-		onSave.accept(image);
-		onClose();
-	}
-
-	private void zoom(int step) {
-		zoom = Math.clamp(zoom + step, 1, 8);
-		layout();
-	}
-
-	private boolean onCanvas(double mouseX, double mouseY) {
-		return mouseX >= originX && mouseY >= originY
-				&& mouseX < originX + image.getWidth() * cell && mouseY < originY + image.getHeight() * cell;
+	private boolean inArea(double mouseX, double mouseY) {
+		return mouseX >= 8 && mouseY >= 22 && mouseX < width - 118 && mouseY < height - 16;
 	}
 
 	private int pixelX(double mouseX) {
-		return (int) (mouseX - originX) / cell;
+		return (int) Math.floor((mouseX - originX) / cell);
 	}
 
 	private int pixelY(double mouseY) {
-		return (int) (mouseY - originY) / cell;
+		return (int) Math.floor((mouseY - originY) / cell);
 	}
 
-	/** Paints with the tool color; the right button (1) always erases. */
-	private int valueFor(int button) {
-		if (button == 1) return 0;
-		return tool == Tool.ERASER ? 0 : color;
+	private boolean inImage(int x, int y) {
+		return x >= 0 && y >= 0 && x < image.getWidth() && y < image.getHeight();
 	}
 
-	private void pick(int px, int py) {
-		int picked = image.getPixel(px, py);
-		if ((picked >>> 24) != 0) setColor(picked);
-	}
-
-	/** Bresenham line so fast strokes do not leave gaps between drag events. */
+	/** Draws a line, so fast mouse moves leave no gaps. */
 	private void line(int x0, int y0, int x1, int y1, int value) {
-		int dx = Math.abs(x1 - x0);
-		int dy = -Math.abs(y1 - y0);
-		int sx = x0 < x1 ? 1 : -1;
-		int sy = y0 < y1 ? 1 : -1;
-		int err = dx + dy;
-		while (true) {
-			image.setPixel(x0, y0, value);
-			if (x0 == x1 && y0 == y1) break;
-			int e2 = 2 * err;
-			if (e2 >= dy) {
-				err += dy;
-				x0 += sx;
-			}
-			if (e2 <= dx) {
-				err += dx;
-				y0 += sy;
-			}
+		int steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+		for (int i = 0; i <= steps; i++) {
+			int x = steps == 0 ? x0 : x0 + Math.round((x1 - x0) * i / (float) steps);
+			int y = steps == 0 ? y0 : y0 + Math.round((y1 - y0) * i / (float) steps);
+			if (inImage(x, y)) image.setPixel(x, y, value);
 		}
 	}
 
-	private void fill(int startX, int startY, int from, int to) {
+	private void fill(int startX, int startY, int to) {
+		int from = image.getPixel(startX, startY);
 		if (from == to) return;
 		Deque<int[]> queue = new ArrayDeque<>();
 		queue.add(new int[]{startX, startY});
 		while (!queue.isEmpty()) {
 			int[] p = queue.poll();
-			if (p[0] < 0 || p[1] < 0 || p[0] >= image.getWidth() || p[1] >= image.getHeight()) continue;
-			if (image.getPixel(p[0], p[1]) != from) continue;
+			if (!inImage(p[0], p[1]) || image.getPixel(p[0], p[1]) != from) continue;
 			image.setPixel(p[0], p[1], to);
 			queue.add(new int[]{p[0] + 1, p[1]});
 			queue.add(new int[]{p[0] - 1, p[1]});
@@ -584,155 +543,123 @@ final class EditorScreen extends Screen {
 
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+		stroke = false;
 		double mx = event.x();
 		double my = event.y();
 		for (int i = 0; i < PALETTE.length; i++) {
-			int x = width - PANEL_X + (i % 4) * 26;
-			int y = 68 + (i / 4) * 22;
-			if (mx >= x && mx < x + 24 && my >= y && my < y + 20) {
+			int x = width - 110 + (i % 4) * 26;
+			int y = 44 + (i / 4) * 14;
+			if (mx >= x && mx < x + 24 && my >= y && my < y + 13) {
 				setColor(PALETTE[i]);
 				return true;
 			}
 		}
-		if (onCanvas(mx, my)) {
-			int px = pixelX(mx);
-			int py = pixelY(my);
-			if (tool == Tool.PICK) {
-				pick(px, py);
-				return true;
-			}
-			undo.addFirst(snapshot());
-			if (undo.size() > 50) undo.removeLast();
-			redo.clear();
-			int value = valueFor(event.button());
-			if (tool == Tool.FILL) fill(px, py, image.getPixel(px, py), value);
-			else image.setPixel(px, py, value);
-			lastX = px;
-			lastY = py;
-			dragging = true;
+		if (!inArea(mx, my)) return super.mouseClicked(event, doubleClick);
+		setFocused(null);
+		int px = pixelX(mx);
+		int py = pixelY(my);
+		if (event.button() == 2 || !inImage(px, py)) return true;
+		if (tool == Tool.PICK && event.button() == 0) {
+			int picked = image.getPixel(px, py);
+			if ((picked >>> 24) != 0) setColor(picked);
 			return true;
 		}
-		return super.mouseClicked(event, doubleClick);
+		undo.addFirst(snapshot());
+		if (undo.size() > 50) undo.removeLast();
+		redo.clear();
+		int value = event.button() == 1 || tool == Tool.ERASER ? 0 : color;
+		if (tool == Tool.FILL) {
+			fill(px, py, value);
+		} else {
+			image.setPixel(px, py, value);
+			stroke = true;
+			lastX = px;
+			lastY = py;
+		}
+		return true;
 	}
 
 	@Override
 	public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
-		if (onCanvas(event.x(), event.y())) {
+		if (event.button() == 2) {
+			originX += dragX;
+			originY += dragY;
+			return true;
+		}
+		if (stroke) {
 			int px = pixelX(event.x());
 			int py = pixelY(event.y());
-			if (tool == Tool.PICK) {
-				pick(px, py);
-				return true;
-			}
-			if (dragging && (tool == Tool.PENCIL || tool == Tool.ERASER) && (px != lastX || py != lastY)) {
-				line(lastX, lastY, px, py, valueFor(event.button()));
-				lastX = px;
-				lastY = py;
-				return true;
-			}
+			line(lastX, lastY, px, py, event.button() == 1 || tool == Tool.ERASER ? 0 : color);
+			lastX = px;
+			lastY = py;
+			return true;
 		}
 		return super.mouseDragged(event, dragX, dragY);
 	}
 
 	@Override
-	public boolean mouseReleased(MouseButtonEvent event) {
-		dragging = false;
-		return super.mouseReleased(event);
-	}
-
-	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-		if (scrollY != 0 && (onCanvas(mouseX, mouseY) || mouseX > width - 122)) {
-			zoom(scrollY > 0 ? 1 : -1);
-			return true;
-		}
-		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
-	}
-
-	private static boolean matches(KeyEvent event, int glfwKey) {
-		return InputConstants.getKey(event) == InputConstants.getKey(glfwKey);
+		if (scrollY == 0 || !inArea(mouseX, mouseY)) return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+		int next = Math.clamp(cell + (scrollY > 0 ? 1 : -1) * Math.max(1, cell / 6), 1, 64);
+		// Keep the pixel under the cursor in place.
+		originX = mouseX - (mouseX - originX) * next / cell;
+		originY = mouseY - (mouseY - originY) * next / cell;
+		cell = next;
+		return true;
 	}
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
-		boolean ctrl = (event.modifiers() & GLFW.GLFW_MOD_CONTROL) != 0;
-		if (ctrl) {
-			if (matches(event, GLFW.GLFW_KEY_Z)) {
-				if ((event.modifiers() & GLFW.GLFW_MOD_SHIFT) != 0) redo();
-				else undo();
-				return true;
-			}
-			if (matches(event, GLFW.GLFW_KEY_Y)) {
-				redo();
-				return true;
-			}
-			if (matches(event, GLFW.GLFW_KEY_S)) {
-				save();
-				return true;
-			}
-			return super.keyPressed(event);
-		}
-		// Do not steal plain keys while the HEX field is focused.
 		if (getFocused() instanceof EditBox) return super.keyPressed(event);
-		if (matches(event, GLFW.GLFW_KEY_B)) {
-			setTool(Tool.PENCIL);
-			return true;
-		}
-		if (matches(event, GLFW.GLFW_KEY_E)) {
-			setTool(Tool.ERASER);
-			return true;
-		}
-		if (matches(event, GLFW.GLFW_KEY_G)) {
-			setTool(Tool.FILL);
-			return true;
-		}
-		if (matches(event, GLFW.GLFW_KEY_I)) {
-			setTool(Tool.PICK);
-			return true;
-		}
-		if (matches(event, GLFW.GLFW_KEY_EQUAL) || matches(event, GLFW.GLFW_KEY_KP_ADD)) {
-			zoom(1);
-			return true;
-		}
-		if (matches(event, GLFW.GLFW_KEY_MINUS) || matches(event, GLFW.GLFW_KEY_KP_SUBTRACT)) {
-			zoom(-1);
-			return true;
-		}
-		return super.keyPressed(event);
+		boolean control = (event.modifiers() & (GLFW.GLFW_MOD_CONTROL | GLFW.GLFW_MOD_SUPER)) != 0;
+		int key = event.key();
+		if (control && key == GLFW.GLFW_KEY_Z) step(undo, redo);
+		else if (control && key == GLFW.GLFW_KEY_Y) step(redo, undo);
+		else if (key == GLFW.GLFW_KEY_B) select(Tool.PENCIL);
+		else if (key == GLFW.GLFW_KEY_E) select(Tool.ERASER);
+		else if (key == GLFW.GLFW_KEY_F) select(Tool.FILL);
+		else if (key == GLFW.GLFW_KEY_I) select(Tool.PICK);
+		else if (key == GLFW.GLFW_KEY_G) grid = !grid;
+		else if (key == GLFW.GLFW_KEY_R) fit();
+		else return super.keyPressed(event);
+		return true;
 	}
 
 	@Override
 	public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
 		super.render(graphics, mouseX, mouseY, delta);
 		graphics.drawCenteredString(font, title, width / 2, 7, 0xFFFFFFFF);
+		graphics.drawString(font, "ПКМ: стереть  Колесо: масштаб  СКМ: двигать", 8, height - 11, 0xFFAAAAAA);
+
+		graphics.enableScissor(8, 22, width - 118, height - 16);
+		int hoverX = pixelX(mouseX);
+		int hoverY = pixelY(mouseY);
 		for (int x = 0; x < image.getWidth(); x++) {
 			for (int y = 0; y < image.getHeight(); y++) {
-				int left = originX + x * cell;
-				int top = originY + y * cell;
-				// Checkerboard shows transparent pixels.
+				int left = (int) originX + x * cell;
+				int top = (int) originY + y * cell;
 				graphics.fill(left, top, left + cell, top + cell, (x + y) % 2 == 0 ? 0xFF555555 : 0xFF777777);
 				graphics.fill(left, top, left + cell, top + cell, image.getPixel(x, y));
+				if (grid && cell >= 6) {
+					graphics.fill(left, top, left + cell, top + 1, 0x40000000);
+					graphics.fill(left, top, left + 1, top + cell, 0x40000000);
+				}
+				if (x == hoverX && y == hoverY && inArea(mouseX, mouseY)) {
+					graphics.fill(left, top, left + cell, top + cell, 0x60FFFFFF);
+				}
 			}
 		}
-		// Highlight the active tool button.
-		int tx = width - PANEL_X + tool.ordinal() * 26;
-		graphics.fill(tx, 42, tx + 25, 44, 0xFFFFFF55);
-		graphics.fill(tx, 64, tx + 25, 66, 0xFFFFFF55);
-		graphics.fill(tx, 42, tx + 2, 66, 0xFFFFFF55);
-		graphics.fill(tx + 23, 42, tx + 25, 66, 0xFFFFFF55);
-		for (int i = 0; i < PALETTE.length; i++) {
-			int x = width - PANEL_X + (i % 4) * 26;
-			int y = 68 + (i / 4) * 22;
-			graphics.fill(x, y, x + 24, y + 20, PALETTE[i] == color ? 0xFFFFFF55 : 0xFF222222);
-			graphics.fill(x + 2, y + 2, x + 22, y + 18, PALETTE[i]);
-		}
-		graphics.fill(width - PANEL_X, 158, width - 6, 166, color);
-		graphics.drawCenteredString(font, fit("B/E/G/I — инструменты · ПКМ — стереть · Ctrl+Z/Y — отмена/повтор · колесо, +/- — масштаб", width - 8),
-				width / 2, height - HINT_Y_OFFSET, 0xFFAAAAAA);
-	}
+		graphics.disableScissor();
 
-	private String fit(String text, int max) {
-		return font.width(text) <= max ? text : font.plainSubstrByWidth(text, max - font.width("...")) + "...";
+		for (int i = 0; i < PALETTE.length; i++) {
+			int x = width - 110 + (i % 4) * 26;
+			int y = 44 + (i / 4) * 14;
+			graphics.fill(x, y, x + 24, y + 13, PALETTE[i] == color ? 0xFFFFFF55 : 0xFF222222);
+			graphics.fill(x + 2, y + 2, x + 22, y + 11, PALETTE[i]);
+		}
+		// Current color
+		graphics.fill(width - 110, 4, width - 6, 18, 0xFF222222);
+		graphics.fill(width - 108, 6, width - 8, 16, color);
 	}
 
 	@Override
