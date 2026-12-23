@@ -17,7 +17,7 @@ import java.util.zip.ZipFile;
 
 /** Reads textures from zip and folder resource packs. */
 public final class PackScanner {
-	private static final Pattern TEXTURE = Pattern.compile("assets/[a-z0-9_.-]+/textures/[a-z0-9_./-]+\\.png");
+	private static final Pattern TEXTURE = Pattern.compile("assets/[a-z0-9_.-]+/(textures/[a-z0-9_./-]+\\.png|sounds/[a-z0-9_./-]+\\.ogg)");
 	private static final int MAX_BYTES = 16 * 1024 * 1024;
 
 	private PackScanner() {
